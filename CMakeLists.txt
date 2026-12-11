@@ -40,3 +40,9 @@ target_link_libraries(shiv_tracee PRIVATE shiv_logger)
 
 add_executable(shiv src/main.cpp)
 target_link_libraries(shiv PRIVATE shiv_tracee shiv_logger)
+
+# Minimal shared library for testing callDlOpen.
+# After building, pass its full path to callDlOpen and check
+# /proc/<pid>/maps for "injectable" to confirm it loaded.
+add_library(injectable SHARED test/injectable.c)
+set_target_properties(injectable PROPERTIES PREFIX "")  # produces injectable.so, not libinjectable.so

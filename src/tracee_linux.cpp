@@ -21,9 +21,6 @@ struct Tracee::impl{
 
   bool isPie;
 
-  // for mmap
-  uint64_t allocAddr;
-  size_t allocSize;
 
   // programs base address read from /proc/<pid>/maps
   uint64_t baseAddr;
@@ -81,6 +78,97 @@ struct Tracee::impl{
       throw std::runtime_error("error: unsupported ELF e_type");
     }
 
+
+  }
+
+  [[nodiscard]] user_regs_struct callInTarget(uint64_t funcAddr, uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t rcx, uint64_t r8, uint64_t r9){
+
+    pid_t childProc = 0;
+
+    if(pid > 0 ) {
+      childProc = pid;
+    } else{
+      throw std::runtime_error("error: process not initialized or terminated");
+    }
+
+    // return value of each ptrace call below, checked right after the call is made
+    long ret;
+
+    // save current registers to be restored later
+    user_regs_struct oldRegs;
+    ret = ptrace(PTRACE_GETREGS, childProc, NULL, &oldRegs);
+    if (ret == -1) {
+      throw std::runtime_error("error: PTRACE_GETREGS failed");
+    }
+
+    // get current instruction
+    errno = 0;
+    long oldCode = ptrace(PTRACE_PEEKTEXT, childProc, oldRegs.rip, NULL);
+    if (oldCode == -1 && errno) {
+      throw std::runtime_error("error: PTRACE_PEEKTEXT failed");
+    }
+
+    // call rax (FF D0) ; int3 (CC)
+    long callInstruction = (oldCode & ~0xFFFFFFL) | 0xCCD0FFL;
+    ret = ptrace(PTRACE_POKETEXT, childProc, (void*)oldRegs.rip, (void*)callInstruction);
+    if (ret == -1) {
+      throw std::runtime_error("error: PTRACE_POKETEXT failed while writing call instruction");
+    }
+
+    /*
+     * We copy oldRegs into newRegs because we are only modifying a few registers.
+     * We still need the old ones to keep the program functioning properly
+     */
+    user_regs_struct newRegs = oldRegs;
+    newRegs.rax = funcAddr;    // address of the function to call
+    newRegs.rdi = rdi;         // function args: rdi, rsi, rdx, rcx, r8, r9
+    newRegs.rsi = rsi;
+    newRegs.rdx = rdx;
+    newRegs.rcx = rcx;
+    newRegs.r8  = r8;
+    newRegs.r9  = r9;
+    newRegs.rsp = (oldRegs.rsp - 128) & ~0xFULL;  // skip red zone + 16-byte align the stack
+    newRegs.orig_rax = -1;                        // stop the kernel from messing with rip if we were in a syscall
+
+    // set new registers
+    ret = ptrace(PTRACE_SETREGS, childProc, NULL, &newRegs);
+    if (ret == -1) {
+      throw std::runtime_error("error: PTRACE_SETREGS failed");
+    }
+
+    // run the function until it returns and hits the int3
+    ret = ptrace(PTRACE_CONT, childProc, NULL, NULL);
+    if (ret == -1) {
+      throw std::runtime_error("error: PTRACE_CONT failed");
+    }
+
+    int status;
+    long waitRet = waitpid(childProc, &status, 0);
+    if (waitRet == -1) {
+      throw std::runtime_error("error: waitpid failed while executing function");
+    }
+    if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+      throw std::runtime_error("error: function did not return to int3 (crashed or got a signal)");
+    }
+
+    // store the result, the function's return value is in the RAX register
+    user_regs_struct resultRegs;
+    ret = ptrace(PTRACE_GETREGS, childProc, NULL, &resultRegs);
+    if (ret == -1) {
+      throw std::runtime_error("error: PTRACE_GETREGS failed while reading function result");
+    }
+
+    // restore old context
+    ret = ptrace(PTRACE_POKETEXT, childProc, (void*)oldRegs.rip, (void*)oldCode);
+    if (ret == -1) {
+      throw std::runtime_error("error: PTRACE_POKETEXT failed while restoring original instruction");
+    }
+    ret = ptrace(PTRACE_SETREGS, childProc, NULL, &oldRegs);
+    if (ret == -1) {
+      throw std::runtime_error("error: PTRACE_SETREGS failed while restoring original registers");
+    }
+
+    return resultRegs;
 
   }
 
@@ -176,10 +264,6 @@ Tracee::Tracee() {
 
   m_impl = std::make_unique<impl>();
 
-  m_impl->allocAddr = 0;
-
-  m_impl->allocSize = 0;
-
   m_impl->pid = 0;
 
 }
@@ -266,13 +350,13 @@ void Tracee::detach(){
   }
 }
 
-void Tracee::createAlloc(size_t size){
+[[nodiscard]] uint64_t Tracee::createAlloc(size_t size){
 
   user_regs_struct result = m_impl->makeSyscall(
       SYS_mmap,
       0,                               // addr  = NULL (kernel chooses)
       static_cast<long long>(size),    // length
-      PROT_READ | PROT_WRITE,          // prot
+      PROT_READ | PROT_WRITE,          // prot: start RW so we can write into it; call makeExec() after
       MAP_PRIVATE | MAP_ANONYMOUS,     // flags
       -1,                              // fd
       0);
@@ -281,56 +365,53 @@ void Tracee::createAlloc(size_t size){
     throw std::runtime_error("error: mmap failed to allocate memory in target process");
   }
 
-  m_impl->allocAddr = result.rax;
-  m_impl->allocSize = size;
+  // return the address to the caller instead of storing it — callers may have multiple
+  // allocations alive at once (e.g. payload + a string for dlopen), so the class
+  // should not own or remember any particular one
+  return result.rax;
 
 }
 
-void Tracee::writePayload(const std::vector<std::byte>& payload){
-
-  // get page size
-  long pageSize = sysconf(_SC_PAGE_SIZE);
-  long totalSize = 0;
-  int remainder = m_impl->allocSize % pageSize;
-
-  // calculate total pages allocated by mmap
-  if (remainder == 0){
-    totalSize = m_impl->allocSize;
-  } 
-  else{
-    totalSize = m_impl->allocSize + pageSize - remainder;
-  }
+void Tracee::writeBytes(uint64_t addr, const std::vector<std::byte>& data){
 
   constexpr size_t kWord = sizeof(long);
-  // starting address
-  uint64_t base = m_impl->allocAddr;
   int64_t pid = m_impl->pid;
 
-  // write payload word by word into our base address from mmap
-  for (size_t offset = 0; offset < payload.size(); offset += kWord) {
-    size_t chunk = std::min(kWord, payload.size() - offset);
-    void* dst = reinterpret_cast<void*>(base + offset);
+  // write data word by word into the target address
+  for (size_t offset = 0; offset < data.size(); offset += kWord) {
+    size_t chunk = std::min(kWord, data.size() - offset);
+    void* dst = reinterpret_cast<void*>(addr + offset);
 
     long word = 0;
-    if (chunk < kWord) {                       // partial tail: preserve neighbors
+    if (chunk < kWord) {                       // partial tail: peek first to preserve the bytes after our data
       errno = 0;
       word = ptrace(PTRACE_PEEKTEXT, pid, dst, nullptr);
       if (word == -1 && errno) {
         throw std::runtime_error("error: reading word from process");
       }
     }
-    std::memcpy(&word, &payload[offset], chunk);
+    std::memcpy(&word, &data[offset], chunk);
 
     if (ptrace(PTRACE_POKETEXT, pid, dst, reinterpret_cast<void*>(word)) == -1) {
       throw std::runtime_error("error: writing word into process failed");
     }
   }
 
-  // change allocated pages to R + E
+}
+
+void Tracee::makeExec(uint64_t addr, size_t size){
+
+  // mprotect requires the address to be page-aligned and the size to be rounded up
+  // to a page boundary, so we calculate the total span of pages that cover [addr, addr+size)
+  long pageSize = sysconf(_SC_PAGE_SIZE);
+  int remainder = size % pageSize;
+  size_t totalSize = (remainder == 0) ? size : size + pageSize - remainder;
+
+  // flip the pages from RW to RX (W^X: a page cannot be both writable and executable)
   user_regs_struct result = m_impl->makeSyscall(
       SYS_mprotect,
-      m_impl->allocAddr,
-      static_cast<size_t>(totalSize),
+      addr,
+      totalSize,
       PROT_READ | PROT_EXEC,
       0,
       0,
@@ -342,15 +423,15 @@ void Tracee::writePayload(const std::vector<std::byte>& payload){
 
 }
 
-void Tracee::hookFunction(int64_t functionAddr){
+void Tracee::hookFunction(int64_t functionAddr, uint64_t payloadAddr){
 
   // get real function address offset from ASLR address
   functionAddr = m_impl->baseAddr + functionAddr;
 
-  // 12-byte absolute jump: movabs rax, allocAddr ; jmp rax
+  // 12-byte absolute jump: movabs rax, payloadAddr ; jmp rax
   // 48 b8 <8-byte abs addr LE>  ff e0
   uint8_t patch[12] = { 0x48, 0xb8, 0,0,0,0,0,0,0,0, 0xff, 0xe0 };
-  std::memcpy(&patch[2], &m_impl->allocAddr, 8);
+  std::memcpy(&patch[2], &payloadAddr, 8);
 
   // return value of each ptrace call below, checked right after the call is made
   long ret;
@@ -377,6 +458,27 @@ void Tracee::hookFunction(int64_t functionAddr){
 
 }
 
+[[nodiscard]] uint64_t Tracee::callDlOpen(const uint64_t addr, const std::string& path, const int flags){
+
+  std::vector<std::byte> bytes(path.size() + 1);
+  std::memcpy(bytes.data(), path.c_str(), path.size() + 1);
+
+  // create space for string
+  uint64_t string_addr = createAlloc(path.size() + 1);
+  // write string into allocated mem
+  writeBytes(string_addr, bytes);
+
+  // get libc addr and add it to get our dlOpen addr.
+  auto libc_addr = getLibraryAddr("libc");
+  auto dl_addr = libc_addr + addr;
+
+  auto result = m_impl->callInTarget(dl_addr, string_addr, static_cast<uint64_t>(flags), 0, 0, 0, 0);
+
+  return result.rax;
+
+}
+
+
 [[nodiscard]] uint64_t Tracee::getLibraryAddr(const std::string& libraryName){
 
   std::string line;
@@ -400,10 +502,6 @@ void Tracee::hookFunction(int64_t functionAddr){
 
 [[nodiscard]] int64_t Tracee::getPid(){
   return m_impl->pid;
-}
-
-[[nodiscard]] uint64_t Tracee::getAllocAddr(){
-  return m_impl->allocAddr;
 }
 
 [[nodiscard]] uint64_t Tracee::getBaseAddr(){

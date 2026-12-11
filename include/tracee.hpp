@@ -18,13 +18,15 @@ public:
 
   void initProc(const std::string& procName);
 
-  void createAlloc(size_t size);
+  [[nodiscard]] uint64_t createAlloc(size_t size);
 
   void readPayloadFromFile(std::string fileName);
 
-  void writePayload(const std::vector<std::byte>& payload);
+  void writeBytes(uint64_t addr, const std::vector<std::byte>& data);
 
-  void hookFunction(int64_t functionAddr);
+  void makeExec(uint64_t addr, size_t size);
+
+  void hookFunction(int64_t functionAddr, uint64_t payloadAddr);
 
   void waitForMain(int64_t mainAddr);
 
@@ -34,11 +36,8 @@ public:
 
   [[nodiscard]] uint64_t getLibraryAddr(const std::string& libraryName);
 
-  [[nodiscard]] uint64_t callDlOpen(const std::string& path);
-
-  [[nodiscard]] uint64_t getAllocAddr();
+  [[nodiscard]] uint64_t callDlOpen(const uint64_t addr, const std::string& path, const int flags);
 
   [[nodiscard]] uint64_t getBaseAddr();
-
 
 };
