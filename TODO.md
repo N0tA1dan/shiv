@@ -166,3 +166,37 @@ The issue is that idk if i want a hard coded address and make a function called 
 I made the function signature in tracee.hpp for calling library functions. We take a function address + a vector of args.
 
 Next is to work on the logic. it will be kind of like makeSyscall, but we need to get the return value that the function returns. After this we can basically finish up shared-library injection then we will be able to finally move onto windows hopefully.
+
+# 9 December 2026
+
+## .so injection plan — build bottom up:
+
+**Layer 1 — `callInTarget(funcAddr, arg1, arg2)` (the engine)**
+- like makeSyscall but for function calls
+- PTRACE_SETREGS: rax = funcAddr, rdi = arg1, rsi = arg2
+- patch 3 bytes at RIP: `FF D0 CC` (call rax + int3)
+- PTRACE_CONT (not singlestep — dlopen is thousands of instrs), wait for SIGTRAP
+- read RAX, restore old bytes + regs
+- NOTE: check RSP 16-byte alignment before call or dlopen will crash (SSE)
+
+**Layer 2 — `callDlOpen(path)` and `callDlSym(handle, symbolName)`**
+- write string into alloc region, get its address
+- look up dlopen/__libc_dlopen_mode and dlsym in libc via ELF .dynsym parse
+- call callInTarget with those args
+
+**Layer 3 — `injectLibrary(soPath)` and `resolveHookAddr(handle, sym)`**
+- injectLibrary: write path to alloc, callDlOpen → returns handle
+- resolveHookAddr: write sym name to alloc, callDlSym(handle, name) → returns fn ptr
+
+**Layer 4 — `hookWithLibrary(targetFuncAddr, soPath)`**
+- injectLibrary → handle
+- resolveHookAddr(handle, "shiv_hook") → hook fn addr
+- patch target: movabs rax, hookFuncAddr / jmp rax (existing hookFunction logic)
+- user's .so just exports `shiv_hook` with same signature as hooked fn
+
+## misc notes
+
+- `callLibraryFunction` in tracee.hpp is redundant — remove it, replace with `callInTarget`
+- this is the same pattern frida uses: inject a .so via dlopen, that .so is the agent that runs hooks. frida just makes the payload a JS runtime. we make it user-written C.
+- `callInTarget` is impl-defined (low level ptrace machinery, same as makeSyscall)
+- `callDlOpen`, `callDlSym` are Tracee members (higher level, deal with strings + libc symbol lookup)

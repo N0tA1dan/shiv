@@ -120,6 +120,7 @@ struct Tracee::impl{
 
     /*
      * We copy oldRegs into newRegs because we are only modifying a few registers.
+     * We still need the old ones to keep the program from functioning properly
      */
     user_regs_struct newRegs = oldRegs;
     newRegs.rax = number;      // SYSCALL number 
