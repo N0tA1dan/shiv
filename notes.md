@@ -33,3 +33,35 @@ Realized writePayload was doing too much. I realized i needed to write other thi
 ## 11 December 2026
 
 Instead of having users always write long payloads for shared library injection and hooking, maybe we can write a stub that acts as a communicator to a server, and the server can send commands on how to control said process, so we dont need to use ptrace.
+
+### Next steps
+
+1. `test/agent.c` — constructor + pthread listener, Unix socket, `for(;;)` command loop
+2. `include/shiv/hooks.h` — `HOOK` and `ORIG` macros only
+3. Wire `main.cpp` so after detach it connects to the socket and sends hook commands
+
+### Injection sequence
+
+```
+1. ptrace attach
+2. inject shellcode → dlopen("agent.so")
+3. agent.so constructor runs, spawns listener thread
+4. ptrace detach
+5. target resumes normally, agent thread running silently alongside
+```
+
+After detach, TracerPid in /proc/<pid>/status returns to 0 — no tracer visible. All further control is over the socket, ptrace is never needed again.
+
+Injecting at startup sidesteps the concurrency problem. The race risk is mid-execution injection where other threads are live and you corrupt state during the patch window. At startup there's one thread and nothing is running, so the window is clean. Mid-execution injection would require pausing all threads via ptrace before patching.
+
+### Hook library exports
+
+For the agent to find hook functions in hooks.so, they must be exported — `dlsym` only resolves symbols with default visibility. Use this macro in the hooks.so header:
+
+```c
+#define HOOK __attribute__((visibility("default")))
+```
+
+User marks each hook with `HOOK`. Build hooks.so with `-fvisibility=hidden` so nothing leaks accidentally — only `HOOK`-marked functions are visible.
+
+`dlsym(handle, "strstr")` returns the address of that function in the mapped .so. The agent uses this address as the JMP target when patching the real function. The agent also fills in an `orig_fn` pointer in hooks.so (resolved via `dlsym` on the real symbol before patching) so the hook can call through to the original.
