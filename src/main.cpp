@@ -103,8 +103,6 @@ int main(int argc, char* argv[]) {
 
   const std::string target  = argv[1];
   const std::string mode    = argv[2];
-  const uint64_t mainOffset = std::stoull(argv[3], nullptr, 16);
-  const uint64_t hookOffset = std::stoull(argv[4], nullptr, 16);
 
   if (mode != "asm" && mode != "so" && mode != "demo") {
     std::cerr << "error: unknown mode '" << mode << "'\n";
@@ -116,6 +114,9 @@ int main(int argc, char* argv[]) {
   if (mode == "so"  && argc < 7) { usage(argv[0]); return EXIT_FAILURE; }
 
   try {
+    const uint64_t mainOffset = std::stoull(argv[3], nullptr, 16);
+    const uint64_t hookOffset = std::stoull(argv[4], nullptr, 16);
+
     Tracee tracee;
 
     tracee.initProc(target);

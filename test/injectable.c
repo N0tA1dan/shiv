@@ -12,10 +12,10 @@
  * __attribute__((constructor)) runs automatically when dlopen loads the
  * library, before dlopen returns. No explicit init call needed.
  */
+#include <stdlib.h>
 #include <stdio.h>
 
 __attribute__((constructor))
 static void on_load(void) {
-    puts("injectable: loaded via dlopen");
-    fflush(stdout);
+    printf("hooked with shared library :3 \n");
 }

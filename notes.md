@@ -29,3 +29,7 @@ For the hook payload, if you have the same parameters for your target function, 
 ## 10 December 2026
 
 Realized writePayload was doing too much. I realized i needed to write other things into a processes memory besides payloads, such as strings for arguments to be passed to functions. So i changed it up a bit and gave the burden of handling addresses to the user. pretty big of a change but its much cleaner and actually is what i intended a while back when i said holding mmap'd address as a m_impl member was a bad idea.
+
+## 11 December 2026
+
+Instead of having users always write long payloads for shared library injection and hooking, maybe we can write a stub that acts as a communicator to a server, and the server can send commands on how to control said process, so we dont need to use ptrace.
